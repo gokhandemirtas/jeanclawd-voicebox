@@ -87,6 +87,12 @@ MLX_TTS_MODEL = os.getenv(
 QWEN_SAMPLE_RATE = 24_000
 SUPERTONIC_VOICE = os.getenv("VOICEBOX_SUPERTONIC_VOICE", "M1")
 FORCE_QWEN = _env_flag("VOICEBOX_FORCE_QWEN")
+OLLAMA_MODEL = "phonon"
+OLLAMA_VOICE = "Hugh"
+_use_ollama = False
+OLLAMA_MODEL = os.getenv("VOICEBOX_OLLAMA_MODEL", "phonon")
+OLLAMA_VOICE = os.getenv("VOICEBOX_OLLAMA_VOICE", "Hugh")
+_use_ollama = False
 _whisper = None
 _tts = None
 _tts_backend = None
@@ -136,6 +142,7 @@ class VoiceboxDashboard:
         self.model_name = (
             MLX_TTS_MODEL if runtime.backend is TTSBackend.mlx_qwen else
             TTS_MODEL if runtime.backend is TTSBackend.qwen else
+            f"Ollama {OLLAMA_MODEL} ({OLLAMA_VOICE})" if runtime.backend is TTSBackend.ollama else
             f"Supertonic-3 ({SUPERTONIC_VOICE})"
         )
         self._refresh()
@@ -352,6 +359,7 @@ class TTSBackend(str, Enum):
     qwen = "qwen"
     mlx_qwen = "mlx_qwen"
     supertonic = "supertonic"
+    ollama = "ollama"
 
 
 @dataclass(frozen=True)
@@ -391,6 +399,7 @@ MODEL_EMOTION_MAP: dict[TTSBackend, dict[Emotion, str]] = {
         Emotion.excited: "laugh",
         Emotion.calm: "gentle",
     },
+    TTSBackend.ollama: {emotion: "neutral" for emotion in Emotion},
 }
 REVERSE_MODEL_EMOTION_MAP: dict[TTSBackend, dict[str, Emotion]] = {
     backend: {model_emotion: emotion for emotion, model_emotion in mapping.items()}
@@ -433,9 +442,17 @@ def _tts_inference_context(runtime: TTSRuntime):
 
 def _get_tts() -> TTSRuntime:
     global _tts, _tts_backend
-    if _tts is None:
+    if _tts_backend is None:
         with _model_lock:
-            if _tts is None:
+            if _tts_backend is None and _use_ollama:
+                if shutil.which("ollama") is None:
+                    raise RuntimeError("--ollama requested but 'ollama' executable not found in PATH")
+                _tts_backend = TTSRuntime(TTSBackend.ollama, None, 24_000)
+                _tts = _tts_backend.model
+                logger.info("TTS backend selected: ollama model=%s voice=%s", OLLAMA_MODEL, OLLAMA_VOICE)
+    if _tts_backend is None:
+        with _model_lock:
+            if _tts_backend is None:
                 if _is_apple_silicon():
                     try:
                         _tts_backend = _load_mlx_qwen()
@@ -650,6 +667,15 @@ def _generate_audio(
     non_streaming_mode: bool,
 ) -> tuple[np.ndarray, int]:
     language = _generation_language(request)
+    if runtime.backend is TTSBackend.ollama:
+        result = subprocess.run(
+            ["ollama", "run", OLLAMA_MODEL, "--voice", OLLAMA_VOICE, text],
+            capture_output=True,
+            check=True,
+        )
+        audio_array, sample_rate = sf.read(io.BytesIO(result.stdout), dtype="float32")
+        return audio_array.reshape(-1), int(sample_rate)
+
     if runtime.backend is TTSBackend.mlx_qwen:
         results = runtime.model.generate_custom_voice(
             text=text,
@@ -1015,10 +1041,16 @@ def main() -> None:
         action="store_true",
         help="show a Rich live dashboard with inference stages, logs, and system telemetry",
     )
+    parser.add_argument(
+        "--ollama",
+        action="store_true",
+        help=f"use Ollama TTS backend (model={OLLAMA_MODEL}, voice={OLLAMA_VOICE})",
+    )
     args = parser.parse_args()
-    global _debug_play_audio, FORCE_QWEN, _dashboard
+    global _debug_play_audio, FORCE_QWEN, _dashboard, _use_ollama
     _debug_play_audio = args.debug
     FORCE_QWEN = FORCE_QWEN or args.force_qwen
+    _use_ollama = args.ollama
     run_options = {
         "host": os.getenv("VOICEBOX_HOST", "0.0.0.0"),
         "port": int(os.getenv("VOICEBOX_PORT", "8000")),
