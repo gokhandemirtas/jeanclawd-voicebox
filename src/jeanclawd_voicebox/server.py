@@ -85,14 +85,20 @@ MLX_TTS_MODEL = os.getenv(
     "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit",
 )
 QWEN_SAMPLE_RATE = 24_000
-SUPERTONIC_VOICE = os.getenv("VOICEBOX_SUPERTONIC_VOICE", "M1")
 FORCE_QWEN = _env_flag("VOICEBOX_FORCE_QWEN")
-OLLAMA_MODEL = "phonon"
-OLLAMA_VOICE = "Hugh"
-_use_ollama = False
 OLLAMA_MODEL = os.getenv("VOICEBOX_OLLAMA_MODEL", "phonon")
 OLLAMA_VOICE = os.getenv("VOICEBOX_OLLAMA_VOICE", "Hugh")
 _use_ollama = False
+VIBEVOICE_MODEL = os.getenv("VOICEBOX_VIBEVOICE_MODEL", "vibevoice/VibeVoice-1.5B-hf")
+VIBEVOICE_VOICE_PRESETS: dict[str, str] = {
+    "alice": "https://huggingface.co/datasets/bezzam/vibevoice_samples/resolve/main/voices/en-Alice_woman.wav",
+    "frank": "https://huggingface.co/datasets/bezzam/vibevoice_samples/resolve/main/voices/en-Frank_man.wav",
+    "carter": "https://huggingface.co/datasets/bezzam/vibevoice_samples/resolve/main/voices/en-Carter_man.wav",
+    "maya": "https://huggingface.co/datasets/bezzam/vibevoice_samples/resolve/main/voices/en-Maya_woman.wav",
+}
+_use_ollama = False
+_use_vibevoice = False
+_vibevoice_processor = None
 _whisper = None
 _tts = None
 _tts_backend = None
@@ -139,12 +145,12 @@ class VoiceboxDashboard:
 
     def set_model(self, runtime: "TTSRuntime") -> None:
         self.backend = runtime.backend.value.replace("_", " ").upper()
-        self.model_name = (
-            MLX_TTS_MODEL if runtime.backend is TTSBackend.mlx_qwen else
-            TTS_MODEL if runtime.backend is TTSBackend.qwen else
-            f"Ollama {OLLAMA_MODEL} ({OLLAMA_VOICE})" if runtime.backend is TTSBackend.ollama else
-            f"Supertonic-3 ({SUPERTONIC_VOICE})"
-        )
+        self.model_name = {
+            TTSBackend.mlx_qwen: MLX_TTS_MODEL,
+            TTSBackend.qwen: TTS_MODEL,
+            TTSBackend.ollama: f"Ollama {OLLAMA_MODEL} ({OLLAMA_VOICE})",
+            TTSBackend.vibevoice: VIBEVOICE_MODEL,
+        }.get(runtime.backend, runtime.backend.value)
         self._refresh()
 
     @contextmanager
@@ -358,8 +364,8 @@ def _get_whisper():
 class TTSBackend(str, Enum):
     qwen = "qwen"
     mlx_qwen = "mlx_qwen"
-    supertonic = "supertonic"
     ollama = "ollama"
+    vibevoice = "vibevoice"
 
 
 @dataclass(frozen=True)
@@ -369,58 +375,23 @@ class TTSRuntime:
     sample_rate: int
 
 
-# These are the model-facing emotion names. The reverse maps are built below
-# so integrations can translate either direction without hard-coding a model.
-# Supertonic has expression tags and speed control rather than Qwen's
-# natural-language instruction parameter. These labels describe the closest
-# available expression profile used by the adapter.
-MODEL_EMOTION_MAP: dict[TTSBackend, dict[Emotion, str]] = {
-    TTSBackend.qwen: {
-        Emotion.neutral: "neutral",
-        Emotion.happy: "happy",
-        Emotion.sad: "sad",
-        Emotion.angry: "angry",
-        Emotion.excited: "excited",
-        Emotion.calm: "calm",
-    },
-    TTSBackend.mlx_qwen: {
-        Emotion.neutral: "neutral",
-        Emotion.happy: "happy",
-        Emotion.sad: "sad",
-        Emotion.angry: "angry",
-        Emotion.excited: "excited",
-        Emotion.calm: "calm",
-    },
-    TTSBackend.supertonic: {
-        Emotion.neutral: "neutral",
-        Emotion.happy: "laugh",
-        Emotion.sad: "sigh",
-        Emotion.angry: "intense",
-        Emotion.excited: "laugh",
-        Emotion.calm: "gentle",
-    },
-    TTSBackend.ollama: {emotion: "neutral" for emotion in Emotion},
-}
-REVERSE_MODEL_EMOTION_MAP: dict[TTSBackend, dict[str, Emotion]] = {
-    backend: {model_emotion: emotion for emotion, model_emotion in mapping.items()}
-    for backend, mapping in MODEL_EMOTION_MAP.items()
-}
-
-# Supertonic supports inline expression tags and speed control. The tags are
-# intentionally conservative because unsupported tags can become audible text.
-SUPERTONIC_EMOTION_CONTROLS: dict[Emotion, tuple[str, float]] = {
-    Emotion.neutral: ("", 1.05),
-    Emotion.happy: ("<laugh>", 1.10),
-    Emotion.sad: ("<sigh>", 0.90),
-    Emotion.angry: ("", 1.15),
-    Emotion.excited: ("<laugh>", 1.20),
-    Emotion.calm: ("<sigh>", 0.85),
-}
-
 
 def _is_apple_silicon() -> bool:
     """MLX uses Metal on native Apple Silicon builds."""
     return platform.system() == "Darwin" and platform.machine() == "arm64"
+
+
+def _load_vibevoice() -> TTSRuntime:
+    global _vibevoice_processor
+    from transformers import AutoProcessor, AutoModelForTextToWaveform
+
+    with _dashboard_activity(f"Loading VibeVoice — {VIBEVOICE_MODEL}"):
+        processor = AutoProcessor.from_pretrained(VIBEVOICE_MODEL)
+        model = AutoModelForTextToWaveform.from_pretrained(VIBEVOICE_MODEL, device_map="auto")
+    _vibevoice_processor = processor
+    sample_rate = int(processor.feature_extractor.sampling_rate)
+    logger.info("TTS backend selected: vibevoice model=%s sample_rate=%d", VIBEVOICE_MODEL, sample_rate)
+    return TTSRuntime(TTSBackend.vibevoice, model, sample_rate)
 
 
 def _load_mlx_qwen() -> TTSRuntime:
@@ -442,6 +413,11 @@ def _tts_inference_context(runtime: TTSRuntime):
 
 def _get_tts() -> TTSRuntime:
     global _tts, _tts_backend
+    if _tts_backend is None:
+        with _model_lock:
+            if _tts_backend is None and _use_vibevoice:
+                _tts_backend = _load_vibevoice()
+                _tts = _tts_backend.model
     if _tts_backend is None:
         with _model_lock:
             if _tts_backend is None and _use_ollama:
@@ -474,25 +450,7 @@ def _get_tts() -> TTSRuntime:
                             _tts_backend = TTSRuntime(TTSBackend.qwen, _tts, QWEN_SAMPLE_RATE)
                             logger.info("TTS backend selected: qwen device=%s", DEVICE)
                         except Exception:
-                            logger.exception("Qwen could not be loaded; falling back to Supertonic")
-
-                if _tts_backend is None:
-                    try:
-                        from supertonic import TTS
-                    except ImportError as exc:
-                        raise RuntimeError(
-                            "Supertonic is required because Qwen is unavailable, but it is not installed. "
-                            "Install the supertonic package in the runtime environment used by Voicebox."
-                        ) from exc
-
-                    with _dashboard_activity("Loading Supertonic model"):
-                        _tts = TTS(auto_download=True)
-                    _tts_backend = TTSRuntime(
-                        TTSBackend.supertonic,
-                        _tts,
-                        44_100,
-                    )
-                    logger.info("TTS backend selected: supertonic")
+                            logger.exception("Qwen could not be loaded")
     if _tts_backend is None:
         raise RuntimeError("No TTS backend is available")
     if _dashboard is not None:
@@ -549,6 +507,102 @@ class SynthesisRequest(BaseModel):
         return self
 
 
+class VoiceInfo(BaseModel):
+    id: str
+    gender: str
+
+
+class BackendInfo(BaseModel):
+    name: str
+    voices: list[VoiceInfo]
+    languages: list[str]
+    long_audio_single_pass: bool
+
+
+class PodcastSpeaker(BaseModel):
+    """One speaker in a podcast, with an optional voice clone reference."""
+
+    name: str = Field(min_length=1, max_length=64)
+    voice: str | None = Field(
+        default=None,
+        description=(
+            "Preset name (alice, frank, carter, maya) or a public URL to a WAV reference clip. "
+            "Omit to let VibeVoice assign a voice automatically."
+        ),
+        max_length=2048,
+    )
+
+
+class PodcastTurn(BaseModel):
+    """One spoken turn in a podcast script."""
+
+    speaker_index: int = Field(ge=0, le=3, description="Zero-based index into the speakers list")
+    text: str = Field(min_length=1, max_length=50_000)
+
+    @field_validator("text")
+    @classmethod
+    def normalize_text(cls, value: str) -> str:
+        normalized = " ".join(
+            line.strip()
+            for line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            if line.strip()
+        )
+        if not normalized:
+            raise ValueError("turn text must contain at least one non-whitespace character")
+        return normalized
+
+
+class PodcastRequest(BaseModel):
+    speakers: list[PodcastSpeaker] = Field(min_length=1, max_length=4)
+    turns: list[PodcastTurn] = Field(min_length=1, max_length=1000)
+    max_new_tokens: int | None = Field(
+        default=None,
+        description="Cap generation at this many tokens. None means generate until the full script is done.",
+        ge=1,
+    )
+    guidance_scale: float | None = Field(
+        default=None,
+        description="Classifier-free guidance scale. Higher values increase adherence to the script at the cost of naturalness. Typical range 1.0–2.0; VibeVoice default is ~1.3.",
+        ge=0.0,
+        le=10.0,
+    )
+    num_diffusion_steps: int | None = Field(
+        default=None,
+        description="Number of diffusion denoising steps. More steps improve quality but increase generation time. Typical range 5–20.",
+        ge=1,
+        le=100,
+    )
+
+    @model_validator(mode="after")
+    def speaker_indices_in_bounds(self):
+        n = len(self.speakers)
+        out_of_bounds = [t.speaker_index for t in self.turns if t.speaker_index >= n]
+        if out_of_bounds:
+            raise ValueError(
+                f"turn speaker_index values {out_of_bounds} exceed the speakers list length ({n})"
+            )
+        return self
+
+
+def _build_vibevoice_conversation(request: PodcastRequest) -> list[dict]:
+    """Convert a PodcastRequest into the VibeVoice chat-template conversation format."""
+    voice_urls: dict[int, str] = {}
+    for i, speaker in enumerate(request.speakers):
+        if speaker.voice is not None:
+            voice_urls[i] = VIBEVOICE_VOICE_PRESETS.get(speaker.voice.lower(), speaker.voice)
+
+    seen: set[int] = set()
+    conversation: list[dict] = []
+    for turn in request.turns:
+        idx = turn.speaker_index
+        content: list[dict] = [{"type": "text", "text": turn.text}]
+        if idx not in seen and idx in voice_urls:
+            content.append({"type": "audio", "url": voice_urls[idx]})
+        seen.add(idx)
+        conversation.append({"role": str(idx), "content": content})
+    return conversation
+
+
 def _emotion_instruction(emotion: Emotion) -> str:
     return {
         Emotion.neutral: "Speak naturally and clearly.",
@@ -558,19 +612,6 @@ def _emotion_instruction(emotion: Emotion) -> str:
         Emotion.excited: "Speak with energetic excitement and bright enthusiasm.",
         Emotion.calm: "Speak calmly, warmly, and meditatively.",
     }[emotion]
-
-
-def _model_emotion(backend: TTSBackend, emotion: Emotion) -> str:
-    """Return the valid model-facing emotion label for a canonical emotion."""
-    return MODEL_EMOTION_MAP[backend][emotion]
-
-
-def _canonical_emotion(backend: TTSBackend, model_emotion: str) -> Emotion:
-    """Translate a model-facing emotion label back to the public emotion enum."""
-    try:
-        return REVERSE_MODEL_EMOTION_MAP[backend][model_emotion]
-    except KeyError as exc:
-        raise ValueError(f"unknown {backend.value} emotion: {model_emotion}") from exc
 
 
 def _qwen_language(language: str) -> str:
@@ -594,22 +635,6 @@ def _generation_language(request: SynthesisRequest) -> str:
     if request.persona is Persona.ztyntchtch:
         return "Japanese"
     return request.language
-
-
-def _supertonic_language(language: str) -> str:
-    """Convert the public language field to Supertonic's ISO language code."""
-    return {
-        "english": "en",
-        "chinese": "zh",
-        "japanese": "ja",
-        "korean": "ko",
-        "german": "de",
-        "french": "fr",
-        "russian": "ru",
-        "portuguese": "pt",
-        "spanish": "es",
-        "italian": "it",
-    }.get(language.lower(), language.lower() if len(language) == 2 else "na")
 
 
 def _split_text_for_streaming(text: str, max_chars: int = 240) -> list[str]:
@@ -652,6 +677,21 @@ def _segment_instruction(segment: SynthesisSegment, request: SynthesisRequest) -
     return " ".join(instructions)
 
 
+def _vibevoice_audio_to_numpy(processor: Any, audio_output: Any) -> tuple[np.ndarray, int]:
+    """Decode VibeVoice model output to a float32 numpy array via a temp WAV file."""
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        fn = f.name
+    try:
+        processor.save_audio(audio_output, fn)
+        audio_np, sr = sf.read(fn, dtype="float32")
+        return audio_np.reshape(-1), int(sr)
+    finally:
+        try:
+            os.unlink(fn)
+        except FileNotFoundError:
+            pass
+
+
 def _audio_array(audio: Any) -> np.ndarray:
     if isinstance(audio, torch.Tensor):
         audio = audio.detach().cpu().numpy()
@@ -667,6 +707,14 @@ def _generate_audio(
     non_streaming_mode: bool,
 ) -> tuple[np.ndarray, int]:
     language = _generation_language(request)
+    if runtime.backend is TTSBackend.vibevoice:
+        conversation = [{"role": "0", "content": [{"type": "text", "text": text}]}]
+        inputs = _vibevoice_processor.apply_chat_template(
+            conversation, return_dict=True, tokenize=True, add_generation_prompt=True,
+        ).to(runtime.model.device, runtime.model.dtype)
+        audio_output = runtime.model.generate(**inputs)
+        return _vibevoice_audio_to_numpy(_vibevoice_processor, audio_output)
+
     if runtime.backend is TTSBackend.ollama:
         result = subprocess.run(
             ["ollama", "run", OLLAMA_MODEL, "--voice", OLLAMA_VOICE, text],
@@ -686,35 +734,14 @@ def _generate_audio(
         result = next(iter(results))
         return _audio_array(result.audio), int(getattr(result, "sample_rate", runtime.sample_rate))
 
-    if runtime.backend is TTSBackend.qwen:
-        wavs, sample_rate = runtime.model.generate_custom_voice(
-            text=text,
-            language=_qwen_language(language),
-            speaker=request.speaker,
-            instruct=_segment_instruction(segment, request),
-            non_streaming_mode=non_streaming_mode,
-        )
-        return _audio_array(wavs[0]), int(sample_rate)
-
-    expression_tag, speed = SUPERTONIC_EMOTION_CONTROLS[segment.emotion]
-    expressive_text = f"{expression_tag} {text}".strip() if expression_tag else text
-    voice_name = request.speaker if request.speaker in {f"M{i}" for i in range(1, 6)} | {f"F{i}" for i in range(1, 6)} else SUPERTONIC_VOICE
-    style = runtime.model.get_voice_style(voice_name=voice_name)
-    logger.debug(
-        "supertonic emotion=%s mapped_to=%s expression=%s speed=%.2f voice=%s",
-        segment.emotion.value,
-        _model_emotion(TTSBackend.supertonic, segment.emotion),
-        expression_tag or "none",
-        speed,
-        voice_name,
+    wavs, sample_rate = runtime.model.generate_custom_voice(
+        text=text,
+        language=_qwen_language(language),
+        speaker=request.speaker,
+        instruct=_segment_instruction(segment, request),
+        non_streaming_mode=non_streaming_mode,
     )
-    wav, _ = runtime.model.synthesize(
-        expressive_text,
-        voice_style=style,
-        lang=_supertonic_language(language),
-        speed=speed,
-    )
-    return _audio_array(wav), runtime.sample_rate
+    return _audio_array(wavs[0]), int(sample_rate)
 
 
 def _pcm16(audio: np.ndarray) -> bytes:
@@ -821,7 +848,7 @@ async def lifespan(_: FastAPI):
     elif FORCE_QWEN:
         logger.info("CUDA unavailable; Qwen is forced on CPU")
     else:
-        logger.info("CUDA unavailable; Supertonic CPU fallback will be used for TTS")
+        logger.info("CUDA unavailable; use --ollama or --vibevoice for TTS on this host")
     yield
     global _whisper, _tts, _tts_backend
     _whisper = None
@@ -831,12 +858,78 @@ async def lifespan(_: FastAPI):
         torch.cuda.empty_cache()
 
 
+_MULTILINGUAL = [
+    "English", "Chinese", "Japanese", "Korean", "German",
+    "French", "Russian", "Portuguese", "Spanish", "Italian",
+]
+
+_BACKEND_VOICES: dict[TTSBackend, list[VoiceInfo]] = {
+    TTSBackend.qwen: [VoiceInfo(id="vivian", gender="female")],
+    TTSBackend.mlx_qwen: [VoiceInfo(id="vivian", gender="female")],
+    TTSBackend.ollama: [],  # populated at runtime; see _build_backend_info
+    TTSBackend.vibevoice: [
+        VoiceInfo(id="alice", gender="female"),
+        VoiceInfo(id="frank", gender="male"),
+        VoiceInfo(id="carter", gender="male"),
+        VoiceInfo(id="maya", gender="female"),
+    ],
+}
+
+
+def _configured_backend() -> TTSBackend | None:
+    """Return the backend that will be selected based on current runtime flags."""
+    if _use_vibevoice:
+        return TTSBackend.vibevoice
+    if _use_ollama:
+        return TTSBackend.ollama
+    if _is_apple_silicon():
+        return TTSBackend.mlx_qwen
+    if DEVICE == "cuda" or FORCE_QWEN:
+        return TTSBackend.qwen
+    return None
+
+
+def _build_backend_info(backend: TTSBackend) -> BackendInfo:
+    display_names = {
+        TTSBackend.qwen: "Qwen3-TTS (PyTorch)",
+        TTSBackend.mlx_qwen: "Qwen3-TTS (MLX)",
+        TTSBackend.ollama: f"Ollama / {OLLAMA_MODEL}",
+        TTSBackend.vibevoice: "VibeVoice",
+    }
+    voices = (
+        [VoiceInfo(id=OLLAMA_VOICE, gender="neutral")]
+        if backend is TTSBackend.ollama
+        else _BACKEND_VOICES[backend]
+    )
+    languages = _MULTILINGUAL if backend in (TTSBackend.qwen, TTSBackend.mlx_qwen) else ["English"]
+    long_pass = backend is not TTSBackend.ollama
+    return BackendInfo(
+        name=display_names[backend],
+        voices=voices,
+        languages=languages,
+        long_audio_single_pass=long_pass,
+    )
+
+
 app = FastAPI(
     title="JeanClawd Voicebox",
     version="0.1.0",
-    description="Local Whisper STT with automatic MLX/PyTorch Qwen or Supertonic TTS",
+    description="Local Whisper STT with MLX/PyTorch Qwen, Ollama, or VibeVoice TTS",
     lifespan=lifespan,
 )
+
+
+@app.get("/info", response_model=BackendInfo)
+async def info():
+    """Return the active TTS backend's name, voices, language support, and capabilities.
+
+    Reports the loaded backend if synthesis has already occurred; otherwise reflects
+    the backend that will be selected based on the current startup flags.
+    """
+    backend = _tts_backend.backend if _tts_backend is not None else _configured_backend()
+    if backend is None:
+        raise HTTPException(status_code=503, detail="No TTS backend is configured. Start with --ollama, --vibevoice, or on a CUDA/Apple Silicon host.")
+    return _build_backend_info(backend)
 
 
 @app.post("/transcribe")
@@ -1022,6 +1115,85 @@ async def synthesize(request: SynthesisRequest):
     )
 
 
+@app.post("/podcast", response_class=StreamingResponse)
+async def podcast(request: PodcastRequest):
+    """Generate a multi-speaker podcast WAV using VibeVoice.
+
+    Requires the server to be started with --vibevoice.
+    Returns audio/wav with the full generated audio.
+    """
+    if not _use_vibevoice:
+        raise HTTPException(
+            status_code=503,
+            detail="VibeVoice is not active. Start the server with --vibevoice.",
+        )
+
+    request_id = uuid.uuid4().hex[:12]
+    started = time.perf_counter()
+    total_chars = sum(len(t.text) for t in request.turns)
+    logger.info(
+        "[%s] podcast request received: speakers=%d turns=%d characters=%d",
+        request_id,
+        len(request.speakers),
+        len(request.turns),
+        total_chars,
+    )
+
+    try:
+        from starlette.concurrency import run_in_threadpool
+
+        runtime = await run_in_threadpool(_get_tts)
+    except Exception as exc:
+        logger.exception("[%s] podcast synthesis failed during model load", request_id)
+        raise HTTPException(
+            status_code=500,
+            detail=f"VibeVoice model load failed; request_id={request_id}. See the server log.",
+            headers={"X-Request-ID": request_id},
+        ) from exc
+
+    def _generate() -> bytes:
+        conversation = _build_vibevoice_conversation(request)
+        inputs = _vibevoice_processor.apply_chat_template(
+            conversation, return_dict=True, tokenize=True, add_generation_prompt=True,
+        ).to(runtime.model.device, runtime.model.dtype)
+        generate_kwargs: dict = {"monitor_progress": True}
+        if request.max_new_tokens is not None:
+            generate_kwargs["max_new_tokens"] = request.max_new_tokens
+        if request.guidance_scale is not None:
+            generate_kwargs["guidance_scale"] = request.guidance_scale
+        if request.num_diffusion_steps is not None:
+            generate_kwargs["num_diffusion_steps"] = request.num_diffusion_steps
+        with _dashboard_activity(
+            f"VibeVoice podcast — {len(request.turns)} turns, {len(request.speakers)} speakers"
+        ):
+            audio_output = runtime.model.generate(**inputs, **generate_kwargs)
+        audio_np, sr = _vibevoice_audio_to_numpy(_vibevoice_processor, audio_output)
+        return _wav_bytes(_pcm16(audio_np), sr)
+
+    try:
+        from starlette.concurrency import run_in_threadpool
+
+        with _inference_lock:
+            wav = await run_in_threadpool(_generate)
+        _autoplay_debug_audio(wav)
+        logger.info("[%s] podcast generated in %.1f seconds", request_id, time.perf_counter() - started)
+        return StreamingResponse(
+            io.BytesIO(wav),
+            media_type="audio/wav",
+            headers={
+                "Content-Disposition": "inline; filename=podcast.wav",
+                "X-Request-ID": request_id,
+            },
+        )
+    except Exception as exc:
+        logger.exception("[%s] podcast synthesis failed", request_id)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Podcast synthesis failed; request_id={request_id}. See the server log.",
+            headers={"X-Request-ID": request_id},
+        ) from exc
+
+
 def main() -> None:
     import uvicorn
 
@@ -1046,11 +1218,17 @@ def main() -> None:
         action="store_true",
         help=f"use Ollama TTS backend (model={OLLAMA_MODEL}, voice={OLLAMA_VOICE})",
     )
+    parser.add_argument(
+        "--vibevoice",
+        action="store_true",
+        help=f"use VibeVoice multi-speaker TTS backend (model={VIBEVOICE_MODEL}); enables /podcast endpoint",
+    )
     args = parser.parse_args()
-    global _debug_play_audio, FORCE_QWEN, _dashboard, _use_ollama
+    global _debug_play_audio, FORCE_QWEN, _dashboard, _use_ollama, _use_vibevoice
     _debug_play_audio = args.debug
     FORCE_QWEN = FORCE_QWEN or args.force_qwen
     _use_ollama = args.ollama
+    _use_vibevoice = args.vibevoice
     run_options = {
         "host": os.getenv("VOICEBOX_HOST", "0.0.0.0"),
         "port": int(os.getenv("VOICEBOX_PORT", "8000")),
