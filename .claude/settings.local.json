@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('hypehound/tts.py'\\).read\\(\\)\\); print\\('tts.py OK'\\)\")",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('hypehound/config.py'\\).read\\(\\)\\); print\\('config.py OK'\\)\")",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('src/jeanclawd_voicebox/server.py'\\).read\\(\\)\\); print\\('parse ok'\\)\")",
+      "Bash(git add *)",
+      "Bash(git commit -m ' *)"
+    ]
+  }
+}
